@@ -210,7 +210,7 @@
       parts.push(String(v));
     });
     var gpsF = form.item.fields.filter(function (f) { return f.t === 'gps'; })[0];
-    if (gpsF && it[gpsF.lat] && it[gpsF.lon]) parts.push('GPS ✓');
+    if (gpsF && it[gpsF.lat] && it[gpsF.lon]) parts.push('GPS ✓' + (it._gpsAcc ? ' ±' + it._gpsAcc + ' m' : ''));
     return parts.slice(0, 6).join(' · ') || '(empty)';
   }
   var NOUNS = { 'PSP plot': ['plot', 'plots'], 'Tree collected': ['tree', 'trees'], 'Batch processed': ['batch', 'batches'],
@@ -245,7 +245,7 @@
     var lbl = esc(f.label) + (f.req ? ' <i>*</i>' : '');
     if (f.t === 'gps') {
       return '<div class="fld"><button type="button" class="btn gps" data-gps="' + path + '">&#128205; ' + esc(f.label) + '</button>' +
-        '<span class="hint" id="gpsmsg_' + path.replace(/\W/g, '_') + '"></span></div>';
+        '<span class="hint" id="gpsmsg_' + path.replace(/\W/g, '_') + '">' + (gpsRun && gpsRun.path === path ? gpsStatusHtml() : '') + '</span></div>';
     }
     if (f.t === 'select') {
       var opts = optList(f, L).slice();
@@ -318,6 +318,7 @@
     $app.innerHTML = html;
     if (keepScroll) window.scrollTo(0, y); else window.scrollTo(0, 0);
     bindForm();
+    gpsRefresh();
   }
 
   function setPath(path, val) {
@@ -424,23 +425,102 @@
     document.getElementById('b_save').onclick = submitForm;
   }
 
+  /* ---------- GPS: listen for a while, average the best readings */
+  var GPS_GOOD = 5;          // stop by itself once the average is this good (m)
+  var GPS_MAX_MS = 120000;   // give up listening after 2 minutes
+  var gpsRun = null;         // {path, i, f, reads:[], watch, timer, started}
+
+  function gpsMsgEl(path) { return document.getElementById('gpsmsg_' + path.replace(/\W/g, '_')); }
+
+  function gpsEstimate(reads) {
+    // ignore the rough first fixes; weight the rest by 1/accuracy² using readings close to the best one
+    var r = reads.length > 3 ? reads.slice(2) : reads.slice();
+    var best = Math.min.apply(null, r.map(function (x) { return x.acc; }));
+    var use = r.filter(function (x) { return x.acc <= Math.max(best * 1.5, best + 2); });
+    var sw = 0, la = 0, lo = 0, al = 0, aw = 0;
+    use.forEach(function (x) {
+      var w = 1 / (x.acc * x.acc); sw += w; la += x.lat * w; lo += x.lon * w;
+      if (x.alt !== null && x.alt !== undefined) { al += x.alt * w; aw += w; }
+    });
+    // readings from one spot share most of their error (canopy, reflections), so averaging helps only modestly:
+    // at most 30% better than the best single reading, and never better than 3 m
+    var est = Math.max(best * Math.max(0.7, 1 - 0.03 * (use.length - 1)), Math.min(best, 3));
+    return { lat: la / sw, lon: lo / sw, alt: aw ? al / aw : null, acc: est, best: best, n: use.length };
+  }
+
+  function gpsStatusHtml() {
+    if (!gpsRun) return '';
+    var r = gpsRun.reads, secs = Math.round((Date.now() - gpsRun.started) / 1000);
+    if (!r.length) return 'Looking for satellites… (' + secs + ' s). Stand still, away from the trunk, phone flat and facing the sky.';
+    var e = gpsEstimate(r), last = r[r.length - 1].acc;
+    return 'Listening ' + secs + ' s · ' + r.length + ' readings · this reading ±' + Math.round(last) + ' m · ' +
+      '<b>average now about ±' + Math.round(e.acc) + ' m</b>' +
+      (e.acc > 10 ? '<br>Keep still. Under thick canopy, move to the nearest gap if you can.' : '') +
+      '<br><button type="button" class="btn gpsuse" id="b_gpsuse">Use this position (±' + Math.round(e.acc) + ' m)</button>' +
+      ' <button type="button" class="link" id="b_gpsstop">Cancel</button>';
+  }
+
+  function gpsRefresh() {
+    if (!gpsRun) return;
+    var m = gpsMsgEl(gpsRun.path);
+    if (!m) return;
+    m.innerHTML = gpsStatusHtml();
+    var u = document.getElementById('b_gpsuse'); if (u) u.onclick = function () { gpsFinish(true); };
+    var c = document.getElementById('b_gpsstop'); if (c) c.onclick = function () { gpsFinish(false); };
+  }
+
+  function gpsStop() {
+    if (!gpsRun) return;
+    if (gpsRun.watch !== undefined) navigator.geolocation.clearWatch(gpsRun.watch);
+    clearInterval(gpsRun.timer);
+  }
+
+  function gpsFinish(use, why) {
+    if (!gpsRun) return;
+    var run = gpsRun; gpsStop(); gpsRun = null;
+    if (!use || !run.reads.length) {
+      var m0 = gpsMsgEl(run.path);
+      if (m0) m0.textContent = why || 'GPS stopped. Nothing was changed.';
+      return;
+    }
+    var e = gpsEstimate(run.reads), it = cur && cur.draft.items[run.i];
+    if (!it) return;
+    it[run.f.lat] = Math.abs(e.lat).toFixed(6);
+    it[run.f.lon] = Math.abs(e.lon).toFixed(6);
+    if (e.alt !== null) it[run.f.alt] = String(Math.round(e.alt));
+    it._gpsAcc = Math.round(e.acc);
+    saveDraft(); renderForm(true);
+    var m2 = gpsMsgEl(run.path);
+    if (m2) m2.textContent = 'Position saved: average of ' + e.n + ' readings, about ±' + Math.round(e.acc) + ' m.' +
+      (e.alt === null ? ' The phone gave no elevation; type it from the GPS unit.' : ' Phone elevation is rough (±10–20 m); use the GPS unit if you have one.');
+  }
+
   function getGps(path) {
     var i = Number(path.split('.')[1]), f = getField(path);
-    var msg = document.getElementById('gpsmsg_' + path.replace(/\W/g, '_'));
+    var msg = gpsMsgEl(path);
     if (!navigator.geolocation) { msg.textContent = 'This phone cannot give a GPS position here. Type it in.'; return; }
-    msg.textContent = 'Getting position… stay still, under open sky if you can.';
-    navigator.geolocation.getCurrentPosition(function (pos) {
-      var c = pos.coords, it = cur.draft.items[i];
-      it[f.lat] = Math.abs(c.latitude).toFixed(5);
-      it[f.lon] = Math.abs(c.longitude).toFixed(5);
-      if (c.altitude !== null && c.altitude !== undefined) it[f.alt] = String(Math.round(c.altitude));
-      saveDraft(); renderForm(true);
-      var m2 = document.getElementById('gpsmsg_' + path.replace(/\W/g, '_'));
-      if (m2) m2.textContent = 'Position taken (accuracy about ' + Math.round(c.accuracy) + ' m)' +
-        (c.altitude === null || c.altitude === undefined ? '. Elevation not given by phone, type it from the GPS unit.' : '.');
+    if (gpsRun) gpsFinish(false);
+    gpsRun = { path: path, i: i, f: f, reads: [], started: Date.now() };
+    gpsRun.watch = navigator.geolocation.watchPosition(function (pos) {
+      if (!gpsRun) return;
+      var c = pos.coords;
+      gpsRun.reads.push({ lat: c.latitude, lon: c.longitude, acc: c.accuracy || 999, alt: (c.altitude === null || c.altitude === undefined) ? null : c.altitude });
+      var e = gpsEstimate(gpsRun.reads);
+      if (gpsRun.reads.length >= 8 && e.acc <= GPS_GOOD) return gpsFinish(true);
+      gpsRefresh();
     }, function (err) {
-      msg.textContent = 'Could not get position (' + (err.code === 1 ? 'location permission is off' : 'no GPS fix yet') + '). Try again or type it in.';
-    }, { enableHighAccuracy: true, timeout: 60000, maximumAge: 0 });
+      if (err.code === 1) return gpsFinish(false, 'Location permission is off for Chrome. Turn it on in the phone settings, or type the position in.');
+      gpsRefresh();
+    }, { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 });
+    gpsRun.timer = setInterval(function () {
+      if (!gpsRun) return;
+      if (Date.now() - gpsRun.started > GPS_MAX_MS) {
+        if (gpsRun.reads.length) return gpsFinish(true);
+        return gpsFinish(false, 'No GPS fix after 2 minutes. Move to a canopy gap and try again, or type it in from the GPS unit.');
+      }
+      gpsRefresh();
+    }, 1000);
+    gpsRefresh();
   }
 
   function hasData(form, it, hd) {
@@ -760,6 +840,7 @@
   /* ------------------------------------------------------------ routing */
   var route = { name: 'home', arg: null };
   function go(name, arg) {
+    if (gpsRun) { gpsStop(); gpsRun = null; }
     route = { name: name, arg: arg };
     if (name === 'setup') return viewSetup();
     if (name === 'form') return openForm(arg);
