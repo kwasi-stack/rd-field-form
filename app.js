@@ -117,6 +117,13 @@
     var q = queue();
     var todays = q.filter(function (s) { return s.date === U.todayISO(); });
     var lastSync = get(K.last, null);
+    function draftNote(k) {
+      var d = get(K.draft + k, null);
+      if (!d) return '';
+      var n = (d.items || []).filter(function (it) { return it._saved; }).length;
+      return '<span class="tsub">Draft: ' + esc(countText(FORMS[k], n)) + ' saved' +
+        (d.savedAt ? ' · last saved ' + esc(U.fmtDateTime(d.savedAt)) : '') + '</span>';
+    }
     var drafts = mine.filter(function (k) { return get(K.draft + k, null); });
 
     h(topbar('R&D daily report') +
@@ -124,7 +131,7 @@
       '<div class="who">' + esc(p.name) + ' · <b>' + esc(p.team) + '</b> · ' + esc(p.unit) + '</div>' +
       mine.map(function (k) {
         return '<button class="btn primary big tile" data-form="' + k + '">' +
-          (drafts.indexOf(k) >= 0 ? 'Continue: ' : 'New: ') + esc(FORMS[k].title) + '</button>';
+          (drafts.indexOf(k) >= 0 ? 'Continue draft: ' : 'New: ') + esc(FORMS[k].title) + draftNote(k) + '</button>';
       }).join('') +
       '<div class="today">' + (todays.length ? 'Today: ' + todays.length + ' report' + (todays.length > 1 ? 's' : '') + ' saved' : 'No report saved today yet') + '</div>' +
       '<div class="row2">' +
@@ -187,7 +194,36 @@
     renderForm();
   }
 
-  function saveDraft() { if (cur) put(K.draft + cur.key, cur.draft); }
+  function saveDraft() { if (cur) { cur.draft.savedAt = Date.now(); put(K.draft + cur.key, cur.draft); } }
+
+  /** one-line description of a saved entry, e.g. "Nauclea diderrichii · BWB-Nd-014-1 · 25.9 cm · 50.6 kg" */
+  function itemSummary(form, it, hd) {
+    var parts = [];
+    form.item.fields.forEach(function (f) {
+      if (f.t === 'gps' || f.k === 'remarks' || !visible(f, hd, it)) return;
+      var v = it[f.k];
+      if (v === '' || v === undefined || v === null) return;
+      if (f.t === 'date') v = U.fmtDate(v);
+      var unit = /\((kg|cm|m|g|ha)\)\s*$/.exec(f.label);
+      if (unit && (f.t === 'number' || f.t === 'decimal')) v = v + ' ' + unit[1];
+      if (f.k === 'n' || f.k === 'w' || f.k === 'elev') return;
+      parts.push(String(v));
+    });
+    var gpsF = form.item.fields.filter(function (f) { return f.t === 'gps'; })[0];
+    if (gpsF && it[gpsF.lat] && it[gpsF.lon]) parts.push('GPS ✓');
+    return parts.slice(0, 6).join(' · ') || '(empty)';
+  }
+  var NOUNS = { 'PSP plot': ['plot', 'plots'], 'Tree collected': ['tree', 'trees'], 'Batch processed': ['batch', 'batches'],
+    'Activity': ['activity', 'activities'], 'Sample': ['sample', 'samples'], 'Point / station': ['point', 'points'] };
+  function noun(form, n) { var x = NOUNS[form.item.label] || [form.item.label.toLowerCase(), form.item.label.toLowerCase() + 's']; return n === 1 ? x[0] : x[1]; }
+  function countText(form, n) { return n + ' ' + noun(form, n); }
+  /** blank entries the team never filled in are dropped (keeping the form's minimum) */
+  function dropBlank(form, d) {
+    for (var i = d.items.length - 1; i >= 0 && d.items.length > form.item.min; i--) {
+      if (!d.items[i]._saved && !hasData(form, d.items[i], d.h)) d.items.splice(i, 1);
+    }
+  }
+  function savedCount(d) { return d.items.filter(function (it) { return it._saved; }).length; }
 
   function optList(f, L) {
     var s = f.src;
@@ -243,14 +279,26 @@
   function renderForm(keepScroll) {
     var form = FORMS[cur.key], L = lists(), d = cur.draft, y = window.scrollY;
     var html = topbar(form.title, 'home') + '<main class="pad"><form id="frm" novalidate>';
+    var nSaved = savedCount(d);
+    html += '<div class="draftbar">Draft on this phone · ' + esc(countText(form, nSaved)) + ' saved' +
+      (d.savedAt ? ' · ' + esc(U.fmtDateTime(d.savedAt)) : '') +
+      '<span class="small2">Nothing is sent until you tap <b>Review &amp; submit</b>.</span></div>';
     html += '<section class="card">';
     form.header.forEach(function (f) { if (visible(f, d.h)) html += control(f, d.h[f.k], 'h.' + f.k, L); });
     html += '</section>';
 
     d.items.forEach(function (it, i) {
-      html += '<section class="card item"><div class="ihead"><b>' + esc(form.item.label) + ' ' + (i + 1) + '</b>' +
-        ((d.items.length > form.item.min) ? '<button type="button" class="link" data-rm="' + i + '">Remove</button>' : '') + '</div>';
+      var rm = (d.items.length > form.item.min) ? '<button type="button" class="link" data-rm="' + i + '">Remove</button>' : '';
+      if (it._saved) {
+        html += '<section class="card item saved" id="item_' + i + '"><div class="ihead"><b>&#10003; ' + esc(form.item.label) + ' ' + (i + 1) + '</b>' +
+          '<span><button type="button" class="link edit" data-edit="' + i + '">Edit</button>' + rm + '</span></div>' +
+          '<div class="isum">' + esc(itemSummary(form, it, d.h)) + '</div></section>';
+        return;
+      }
+      html += '<section class="card item" id="item_' + i + '"><div class="ihead"><b>' + esc(form.item.label) + ' ' + (i + 1) + '</b>' + rm + '</div>';
       form.item.fields.forEach(function (f) { if (visible(f, d.h, it)) html += control(f, it[f.k], 'i.' + i + '.' + f.k, L); });
+      html += '<div class="errs" id="ierr_' + i + '"></div>';
+      html += '<button type="button" class="btn wide savei" data-savei="' + i + '">&#10003; Save this ' + esc(noun(form, 1)) + ' to draft</button>';
       html += '</section>';
     });
     html += '<button type="button" class="btn wide add" id="b_add">+ ' + esc(form.item.addLabel) + '</button>';
@@ -261,8 +309,11 @@
       html += '</section>';
     }
     html += '<div id="errs" class="errs"></div>';
-    html += '<button type="button" class="btn primary big" id="b_save">Save report</button>';
-    html += '<button type="button" class="btn wide quiet" id="b_clear">Clear this form</button>';
+    html += '<button type="button" class="btn wide" id="b_draft">Save draft and close</button>';
+    var nReal = d.items.filter(function (it) { return it._saved || hasData(form, it, d.h); }).length;
+    html += '<button type="button" class="btn primary big" id="b_save">Review &amp; submit' +
+      (nReal ? ' (' + esc(countText(form, nReal)) + ')' : '') + '</button>';
+    html += '<button type="button" class="btn wide quiet" id="b_clear">Delete this draft</button>';
     html += '</form></main>' + datalists(form, L);
     $app.innerHTML = html;
     if (keepScroll) window.scrollTo(0, y); else window.scrollTo(0, 0);
@@ -316,8 +367,41 @@
       // a header choice can show / hide other fields
       if (e.target.tagName === 'SELECT' || (f && f.onPick) || (f && f.k === 'mtCount') || path === 'h.date') renderForm(true);
     });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-savei]'), function (b) {
+      b.onclick = function () {
+        var i = Number(b.getAttribute('data-savei')), form = FORMS[cur.key];
+        var v = validateItem(form, cur.draft, i);
+        var box = document.getElementById('ierr_' + i);
+        Array.prototype.forEach.call(document.querySelectorAll('#item_' + i + ' .bad'), function (el) { el.classList.remove('bad'); });
+        if (v.errs.length) {
+          box.innerHTML = '<b>Please fix:</b>' + v.errs.map(function (x) { return '<div>' + esc(x) + '</div>'; }).join('');
+          v.bad.forEach(function (p) { var el = document.querySelector('[data-path="' + p + '"]'); if (el) el.classList.add('bad'); });
+          return;
+        }
+        cur.draft.items[i]._saved = true;
+        saveDraft(); renderForm(true);
+        toast(form.item.label + ' ' + (i + 1) + ' saved to draft. Add the next ' + noun(form, 1) + ' when you are ready.');
+      };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-edit]'), function (b) {
+      b.onclick = function () {
+        var i = Number(b.getAttribute('data-edit'));
+        cur.draft.items[i]._saved = false; saveDraft(); renderForm(true);
+        var el = document.getElementById('item_' + i); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      };
+    });
+    document.getElementById('b_draft').onclick = function () {
+      var form = FORMS[cur.key], d = cur.draft;
+      d.items.forEach(function (it, i) { if (!it._saved && hasData(form, it, d.h) && !validateItem(form, d, i).errs.length) it._saved = true; });
+      dropBlank(form, d);
+      saveDraft();
+      toast('Draft saved on this phone (' + countText(form, savedCount(d)) + '). Open it again to add more or submit.', 5000);
+      cur = null; go('home');
+    };
     document.getElementById('b_add').onclick = function () {
       var form = FORMS[cur.key], d = cur.draft;
+      // entries that are complete fold away so the new one is easy to find
+      d.items.forEach(function (it, i) { if (!it._saved && !validateItem(form, d, i).errs.length) it._saved = true; });
       d.items.push(newItem(form, d.items[d.items.length - 1], d.h));
       saveDraft(); renderForm(true);
       var cards = document.querySelectorAll('.item');
@@ -334,7 +418,7 @@
       b.onclick = function () { getGps(b.getAttribute('data-gps')); };
     });
     document.getElementById('b_clear').onclick = function () {
-      if (!window.confirm('Clear everything typed in this form?')) return;
+      if (!window.confirm('Delete this whole draft, including every saved ' + noun(FORMS[cur.key], 1) + '? This cannot be undone.')) return;
       del(K.draft + cur.key); cur.draft = newDraft(cur.key); renderForm();
     };
     document.getElementById('b_save').onclick = submitForm;
@@ -359,9 +443,25 @@
     }, { enableHighAccuracy: true, timeout: 60000, maximumAge: 0 });
   }
 
-  function validate(form, d, L) {
-    var errs = [], bad = [];
-    function check(f, v, path, where) {
+  function hasData(form, it, hd) {
+    return form.item.fields.some(function (f) {
+      if (f.t === 'gps' || !visible(f, hd, it)) return false;
+      var v = it[f.k], def = resolveDef(f, { h: hd });
+      return v !== '' && v !== undefined && v !== null && v !== def;
+    });
+  }
+  function validateItem(form, d, i) {
+    var errs = [], bad = [], it = d.items[i];
+    form.item.fields.forEach(function (f) { if (visible(f, d.h, it)) checkField(f, it[f.k], 'i.' + i + '.' + f.k, '', errs, bad); });
+    if (form.validate) {
+      // run the form's own checks on this entry alone (e.g. GPS inside Sierra Leone)
+      form.validate(d.h, [it], lists()).forEach(function (m) {
+        if (/^(Tree|Plot|Batch|Sample|Point|Entry) 1: /.test(m)) errs.push(m.replace(/^\w+ 1: /, ''));
+      });
+    }
+    return { errs: errs, bad: bad };
+  }
+  function checkField(f, v, path, where, errs, bad) {
       if (f.t === 'gps') return;
       var empty = v === '' || v === undefined || v === null;
       if (f.req && empty) { errs.push(where + f.label + ' is missing.'); bad.push(path); return; }
@@ -373,7 +473,11 @@
         if (f.int && Math.round(x) !== x) { errs.push(where + f.label + ' must be a whole number.'); bad.push(path); }
       }
       if (f.t === 'date' && f.k === 'date' && v > U.todayISO()) { errs.push(where + 'the date is in the future.'); bad.push(path); }
-    }
+  }
+
+  function validate(form, d, L) {
+    var errs = [], bad = [];
+    function check(f, v, path, where) { checkField(f, v, path, where, errs, bad); }
     form.header.concat(form.extra ? form.extra.fields : []).forEach(function (f) { if (visible(f, d.h)) check(f, d.h[f.k], 'h.' + f.k, ''); });
     if (d.items.length < form.item.min) errs.push('Add at least ' + form.item.min + ' ' + form.item.label.toLowerCase() + '.');
     d.items.forEach(function (it, i) {
@@ -417,10 +521,17 @@
 
   function submitForm() {
     var form = FORMS[cur.key], L = lists(), d = cur.draft;
+    var before = d.items.length;
+    dropBlank(form, d);
+    if (d.items.length !== before) { saveDraft(); renderForm(true); }
     Array.prototype.forEach.call(document.querySelectorAll('.bad'), function (el) { el.classList.remove('bad'); });
     var v = validate(form, d, L);
     var box = document.getElementById('errs');
     if (v.errs.length) {
+      // open any saved entry that has a problem so it can be fixed
+      var reopen = false;
+      v.bad.forEach(function (p) { var m = /^i\.(\d+)\./.exec(p); if (m && d.items[Number(m[1])]._saved) { d.items[Number(m[1])]._saved = false; reopen = true; } });
+      if (reopen) { saveDraft(); renderForm(true); box = document.getElementById('errs'); }
       box.innerHTML = '<b>Please fix:</b>' + v.errs.map(function (x) { return '<div>' + esc(x) + '</div>'; }).join('');
       v.bad.forEach(function (p) { var el = document.querySelector('[data-path="' + p + '"]'); if (el) el.classList.add('bad'); });
       box.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -431,12 +542,37 @@
     if (warn.length && !cur.ack) {
       cur.ack = true;
       box.innerHTML = '<b>Check before saving:</b>' + warn.map(function (x) { return '<div>' + esc(x) + '</div>'; }).join('') +
-        '<div>Press <b>Save report</b> again to save anyway.</div>';
+        '<div>Press <b>Review &amp; submit</b> again to carry on anyway.</div>';
       box.className = 'errs warnbox';
       box.scrollIntoView({ behavior: 'smooth', block: 'center' });
       return;
     }
 
+    viewReview(hd, items);
+  }
+
+  function viewReview(hd, items) {
+    var form = FORMS[cur.key], d = cur.draft;
+    var preview = form.whatsapp(hd, items, { footer: '' });
+    h(topbar('Review before submitting', null) + '<main class="pad">' +
+      '<p class="lead">Check the report. <b>Submit</b> sends it to the MIS (now, or as soon as there is signal). ' +
+      'To change anything, go back to the draft.</p>' +
+      '<section class="card"><div class="ihead"><b>' + esc(form.title) + ' · ' + esc(U.fmtDate(hd.date)) + '</b></div>' +
+      '<div class="isum">' + esc(form.summary(hd, items)) + '</div></section>' +
+      d.items.map(function (it, i) {
+        return '<section class="card item saved"><div class="ihead"><b>' + esc(form.item.label) + ' ' + (i + 1) + '</b></div>' +
+          '<div class="isum">' + esc(itemSummary(form, it, d.h)) + (it.remarks ? '<br>Remarks: ' + esc(it.remarks) : '') + '</div></section>';
+      }).join('') +
+      '<details class="more"><summary>WhatsApp message that will be shared</summary><div class="msg">' + esc(preview) + '</div></details>' +
+      '<button class="btn primary big" id="b_submit">Submit ' + esc(countText(form, items.length)) + '</button>' +
+      '<button class="btn wide" id="b_back">Back to draft (edit)</button>' +
+      '</main>');
+    document.getElementById('b_back').onclick = function () { renderForm(); };
+    document.getElementById('b_submit').onclick = function () { this.disabled = true; finaliseSubmit(hd, items); };
+  }
+
+  function finaliseSubmit(hd, items) {
+    var form = FORMS[cur.key];
     var p = profile();
     var id = makeId(hd.team || p.team, hd.date || U.todayISO());
     var ctx = { footer: '\nReported by: ' + p.name + '\nRef: ' + id };

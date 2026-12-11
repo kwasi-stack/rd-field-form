@@ -4,7 +4,7 @@
  * in the background (used from the next opening).
  * Change CACHE when you publish new app files.
  */
-var CACHE = 'rd-form-v1';
+var CACHE = 'rd-form-v2';
 var FILES = ['./', 'index.html', 'config.js', 'util.js', 'forms.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', function (e) {
